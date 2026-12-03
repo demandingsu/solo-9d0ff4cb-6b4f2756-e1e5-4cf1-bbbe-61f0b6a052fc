@@ -1,14 +1,25 @@
-"""领域服务：配捐引擎、退款、拨付确认。
+"""领域服务：增量配捐引擎、退款补位、拨付确认。
 
 核心规则
 --------
 1. 金额全部为整数分。
 2. 配捐按捐款登记顺序（donation.id 递增）逐笔处理，只给未退款捐款配捐。
-3. 每笔捐款的配捐额 = min(该捐款人剩余个人上限, 赞助总额剩余, 该笔捐款金额)，
+3. 每笔捐款的配捐额 = min(该捐款人剩余个人上限, 赞助总额剩余, 该笔捐款金额 − 已拨)，
    因此可能少配或不配；每笔待拨 + 已拨不会超过该笔捐款金额。
 4. 已拨金额始终占用「个人上限」和「赞助总额」两类额度，原捐款退款也不释放。
-5. 任何可能改变待拨的事件（登记捐款 / 整笔退款）都会全量重算待拨，
-   保证退款腾出的待拨额度自动按登记顺序补位。
+
+增量实现（schema_version=1，应用 v2）
+------------------------------------
+各表的 pending_amount / disbursed_amount 额度列在每个写事务内同步维护：
+
+- **登记捐款（O(1)）**：活动起始额度在迁移/建表时核算一次，登记只读取
+  campaign / donor / donation 三行状态计算本笔待拨，插入至多一条待拨行，
+  读取与写入的行数都不随历史笔数增长。
+- **退款补位（O(后续有效捐款)）**：退款作废旧待拨后，按登记顺序扫描该活动
+  后续未退款捐款贪心补位。补位只增加已有待拨行的金额或插入新行，
+  **从不删除或重建已有待拨**，因此已有待拨沿用原 allocation.id。
+- 并发登记由 BEGIN IMMEDIATE 串行化；写事务按 donation.id 递增取得，
+  后入事务读到的是前面所有登记后的最新额度，天然按入账顺序共用两类额度。
 """
 
 from __future__ import annotations
@@ -31,6 +42,23 @@ class Conflict(HTTPException):
         super().__init__(status_code=409, detail=message)
 
 
+# 测试用故障注入点：置为异常实例时，下一次待拨写入前抛出，验证整事务回滚。
+_WRITE_FAILURE_HOOK: Exception | None = None
+
+
+def arm_write_failure(exc: Exception | None) -> None:
+    """仅供自测：安排下一次配捐写入失败。"""
+    global _WRITE_FAILURE_HOOK
+    _WRITE_FAILURE_HOOK = exc
+
+
+def _maybe_fail_write() -> None:
+    global _WRITE_FAILURE_HOOK
+    if _WRITE_FAILURE_HOOK is not None:
+        exc, _WRITE_FAILURE_HOOK = _WRITE_FAILURE_HOOK, None
+        raise exc
+
+
 @contextmanager
 def immediate_tx(conn: sqlite3.Connection):
     """BEGIN IMMEDIATE 写事务，异常自动回滚。"""
@@ -45,7 +73,8 @@ def immediate_tx(conn: sqlite3.Connection):
 
 def require_campaign(conn: sqlite3.Connection, campaign_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT id, name, total_budget FROM campaign WHERE id=?",
+        "SELECT id, name, total_budget, pending_amount, disbursed_amount "
+        "FROM campaign WHERE id=?",
         (campaign_id,),
     ).fetchone()
     if row is None:
@@ -55,7 +84,8 @@ def require_campaign(conn: sqlite3.Connection, campaign_id: int) -> sqlite3.Row:
 
 def require_project(conn: sqlite3.Connection, campaign_id: int, project_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT id, name FROM project WHERE id=? AND campaign_id=?",
+        "SELECT id, name, pending_amount, disbursed_amount "
+        "FROM project WHERE id=? AND campaign_id=?",
         (project_id, campaign_id),
     ).fetchone()
     if row is None:
@@ -65,7 +95,8 @@ def require_project(conn: sqlite3.Connection, campaign_id: int, project_id: int)
 
 def require_donor(conn: sqlite3.Connection, campaign_id: int, donor_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT id, name, personal_cap FROM donor WHERE id=? AND campaign_id=?",
+        "SELECT id, name, personal_cap, pending_amount, disbursed_amount "
+        "FROM donor WHERE id=? AND campaign_id=?",
         (donor_id, campaign_id),
     ).fetchone()
     if row is None:
@@ -83,94 +114,206 @@ def require_donation(conn: sqlite3.Connection, campaign_id: int, donation_id: in
     return row
 
 
-def recompute_allocations(conn: sqlite3.Connection, campaign_id: int) -> None:
-    """全量重算某活动的待拨（pending）配捐。
+# ---------------------------------------------------------------- 待拨行原语
 
-    调用方需已持有写事务。已拨（disbursed）记录永不删除。
+
+def _upsert_pending_allocation(
+    conn: sqlite3.Connection,
+    campaign_id: int,
+    donation: sqlite3.Row,
+    total_amount: int,
+) -> None:
+    """把某笔捐款的待拨置为 total_amount，沿用已有待拨行的 allocation.id。
+
+    一笔捐款至多一条 pending 行（部分唯一索引保证）：
+    - 已有待拨行 -> 只 UPDATE 金额（补位增加额度，id 不变）；
+    - 尚无待拨行 -> INSERT 新行。
+    同时增量维护 donation / donor / project / campaign 四类额度。
+    调用方需已持有写事务，且 total_amount >= 该捐款当前待拨金额。
     """
-    campaign = require_campaign(conn, campaign_id)
-    total_budget = campaign["total_budget"]
+    existing = conn.execute(
+        "SELECT id, amount FROM allocation "
+        "WHERE donation_id=? AND status='pending'",
+        (donation["id"],),
+    ).fetchone()
 
-    # 已拨金额始终占用赞助总额（即便原捐款后来退款）
-    used_global = conn.execute(
-        "SELECT COALESCE(SUM(amount), 0) AS s FROM allocation "
-        "WHERE campaign_id=? AND status='disbursed'",
-        (campaign_id,),
-    ).fetchone()["s"]
-
-    # 每个捐款人已被占用的额度（已拨部分；退款也不释放）
-    donor_used: dict[int, int] = {}
-    for row in conn.execute(
-        """
-        SELECT d.donor_id AS donor_id, COALESCE(SUM(a.amount), 0) AS s
-          FROM allocation a
-          JOIN donation d ON d.id = a.donation_id
-         WHERE a.campaign_id = ? AND a.status = 'disbursed'
-         GROUP BY d.donor_id
-        """,
-        (campaign_id,),
-    ):
-        donor_used[row["donor_id"]] = row["s"]
-
-    # 每笔捐款已被确认拨付的金额：待拨+已拨 <= 捐款金额 的不变量要靠它兜底，
-    # 尤其是少配后部分已拨、后续重算再补位的场景
-    donation_disbursed: dict[int, int] = {}
-    for row in conn.execute(
-        """
-        SELECT donation_id AS donation_id, COALESCE(SUM(amount), 0) AS s
-          FROM allocation
-         WHERE campaign_id = ? AND status = 'disbursed'
-         GROUP BY donation_id
-        """,
-        (campaign_id,),
-    ):
-        donation_disbursed[row["donation_id"]] = row["s"]
-
-    # 待拨全部推倒，按规则重建
-    conn.execute(
-        "DELETE FROM allocation WHERE campaign_id=? AND status='pending'",
-        (campaign_id,),
-    )
-
-    caps = {
-        row["id"]: row["personal_cap"]
-        for row in conn.execute(
-            "SELECT id, personal_cap FROM donor WHERE campaign_id=?",
-            (campaign_id,),
+    if existing is not None:
+        delta = total_amount - existing["amount"]
+        if delta <= 0:
+            return
+        _maybe_fail_write()
+        conn.execute(
+            "UPDATE allocation SET amount=? WHERE id=?",
+            (total_amount, existing["id"]),
         )
-    }
-
-    # 仅未退款捐款参与配捐，按登记顺序逐笔配足
-    donations = conn.execute(
-        """
-        SELECT id, donor_id, project_id, amount
-          FROM donation
-         WHERE campaign_id=? AND refunded=0
-         ORDER BY id ASC
-        """,
-        (campaign_id,),
-    ).fetchall()
-
-    remaining_global = total_budget - used_global
-    for donation in donations:
-        donor_id = donation["donor_id"]
-        room_personal = caps[donor_id] - donor_used.get(donor_id, 0)
-        room_global = remaining_global
-        # 同一捐款的已拨部分要先扣除，保证 待拨+已拨 <= 捐款金额
-        room_donation = donation["amount"] - donation_disbursed.get(donation["id"], 0)
-        amount = min(room_personal, room_global, room_donation)
-        if amount <= 0:
-            continue
+    else:
+        delta = total_amount
+        if delta <= 0:
+            return
+        _maybe_fail_write()
         conn.execute(
             """
             INSERT INTO allocation
                 (campaign_id, donation_id, project_id, amount, status)
             VALUES (?, ?, ?, ?, 'pending')
             """,
-            (campaign_id, donation["id"], donation["project_id"], amount),
+            (campaign_id, donation["id"], donation["project_id"], total_amount),
         )
-        donor_used[donor_id] = donor_used.get(donor_id, 0) + amount
-        remaining_global -= amount
+
+    conn.execute(
+        "UPDATE donation SET pending_amount = pending_amount + ? WHERE id=?",
+        (delta, donation["id"]),
+    )
+    conn.execute(
+        "UPDATE donor SET pending_amount = pending_amount + ? WHERE id=?",
+        (delta, donation["donor_id"]),
+    )
+    conn.execute(
+        "UPDATE project SET pending_amount = pending_amount + ? WHERE id=?",
+        (delta, donation["project_id"]),
+    )
+    conn.execute(
+        "UPDATE campaign SET pending_amount = pending_amount + ? WHERE id=?",
+        (delta, campaign_id),
+    )
+
+
+def _delete_pending_allocation(
+    conn: sqlite3.Connection, campaign_id: int, donation: sqlite3.Row
+) -> int:
+    """作废旧笔捐款的待拨行，同步释放四类 pending 额度，返回释放的金额。"""
+    row = conn.execute(
+        "SELECT id, amount FROM allocation "
+        "WHERE donation_id=? AND status='pending'",
+        (donation["id"],),
+    ).fetchone()
+    if row is None:
+        return 0
+    amount = row["amount"]
+    conn.execute("DELETE FROM allocation WHERE id=?", (row["id"],))
+    conn.execute(
+        "UPDATE donation SET pending_amount = pending_amount - ? WHERE id=?",
+        (amount, donation["id"]),
+    )
+    conn.execute(
+        "UPDATE donor SET pending_amount = pending_amount - ? WHERE id=?",
+        (amount, donation["donor_id"]),
+    )
+    conn.execute(
+        "UPDATE project SET pending_amount = pending_amount - ? WHERE id=?",
+        (amount, donation["project_id"]),
+    )
+    conn.execute(
+        "UPDATE campaign SET pending_amount = pending_amount - ? WHERE id=?",
+        (amount, campaign_id),
+    )
+    return amount
+
+
+# ---------------------------------------------------------------- 配捐计算
+
+
+def _allocate_for_donation(
+    campaign: sqlite3.Row, donor: sqlite3.Row, donation: sqlite3.Row
+) -> int:
+    """按三类余量计算一笔**全新**捐款的待拨总额（其当前待拨为 0，登记路径）。
+
+    待拨总额 = min(个人上限 − 个人已占用, 赞助总额 − 全局已占用, 捐款金额 − 本笔已拨)
+    其中「已占用」= 待拨 + 已拨；已拨永不释放。
+    """
+    room_personal = (
+        donor["personal_cap"] - donor["pending_amount"] - donor["disbursed_amount"]
+    )
+    room_global = (
+        campaign["total_budget"]
+        - campaign["pending_amount"]
+        - campaign["disbursed_amount"]
+    )
+    room_donation = donation["amount"] - donation["disbursed_amount"]
+    amount = min(room_personal, room_global, room_donation)
+    return max(amount, 0)
+
+
+def _backfill_target(
+    campaign: dict, donor: dict, donation: sqlite3.Row
+) -> int:
+    """补位路径：计算某笔**已有待拨**的捐款在当前余量下应达到的待拨总额。
+
+    与登记路径不同，本笔当前 pending_amount 可能 > 0。可新增额度受三类余量约束，
+    但任一余量都不得把已有的待拨挤掉（补位只增不减）：
+        目标总额 = 现有待拨 + min(个人余量, 全局余量, 本笔捐款剩余空间)
+    """
+    room_personal = (
+        donor["personal_cap"] - donor["pending_amount"] - donor["disbursed_amount"]
+    )
+    room_global = (
+        campaign["total_budget"]
+        - campaign["pending_amount"]
+        - campaign["disbursed_amount"]
+    )
+    room_donation = (
+        donation["amount"]
+        - donation["pending_amount"]
+        - donation["disbursed_amount"]
+    )
+    growth = max(min(room_personal, room_global, room_donation), 0)
+    return donation["pending_amount"] + growth
+
+
+def _backfill_after_refund(
+    conn: sqlite3.Connection, campaign_id: int, after_donation_id: int
+) -> None:
+    """退款后按登记顺序对后续有效捐款贪心补位（含跨项目）。
+
+    只处理 id > after_donation_id 的未退款捐款。补位只增不减：
+    已有待拨行则 UPDATE 原行（id 不变），没有则 INSERT。
+    赞助总额重新吃满即可提前结束。调用方需已持有写事务。
+    """
+    # 补位在内存中维护活动与各捐款人的最新额度快照，避免每补一笔就重查整表
+    campaign: dict = dict(require_campaign(conn, campaign_id))
+    if (
+        campaign["pending_amount"] + campaign["disbursed_amount"]
+        >= campaign["total_budget"]
+    ):
+        # 退款只释放待拨、不释放已拨；若预算仍被占满则无额度可补
+        return
+
+    donors: dict[int, dict] = {
+        r["id"]: dict(r)
+        for r in conn.execute(
+            "SELECT id, personal_cap, pending_amount, disbursed_amount "
+            "FROM donor WHERE campaign_id=?",
+            (campaign_id,),
+        ).fetchall()
+    }
+
+    donations = conn.execute(
+        """
+        SELECT id, donor_id, project_id, amount, pending_amount, disbursed_amount
+          FROM donation
+         WHERE campaign_id=? AND refunded=0 AND id > ?
+         ORDER BY id ASC
+        """,
+        (campaign_id, after_donation_id),
+    ).fetchall()
+
+    for donation in donations:
+        donor = donors[donation["donor_id"]]
+        target = _backfill_target(campaign, donor, donation)
+        if target > donation["pending_amount"]:
+            _upsert_pending_allocation(conn, campaign_id, donation, target)
+            # 同步内存快照，供后续捐款继续按最新额度计算
+            delta = target - donation["pending_amount"]
+            donor["pending_amount"] += delta
+            campaign["pending_amount"] += delta
+            if (
+                campaign["pending_amount"] + campaign["disbursed_amount"]
+                >= campaign["total_budget"]
+            ):
+                break
+
+
+# ---------------------------------------------------------------- 写操作
 
 
 def create_donation(
@@ -192,12 +335,20 @@ def create_donation(
             (campaign_id, donor_id, project_id, amount),
         )
         donation_id = cur.lastrowid
-        recompute_allocations(conn, campaign_id)
+
+        # 登记只读本笔相关的三个状态行，与历史笔数无关
+        campaign = require_campaign(conn, campaign_id)
+        donor = require_donor(conn, campaign_id, donor_id)
+        donation = require_donation(conn, campaign_id, donation_id)
+
+        target = _allocate_for_donation(campaign, donor, donation)
+        if target > 0:
+            _upsert_pending_allocation(conn, campaign_id, donation, target)
     return require_donation(conn, campaign_id, donation_id)
 
 
 def refund_donation(conn: sqlite3.Connection, campaign_id: int, donation_id: int) -> sqlite3.Row:
-    """整笔退款：删除该笔捐款的待拨，已拨保留并继续占用两类额度，随后补位重算。"""
+    """整笔退款：作废旧待拨（已拨保留并继续占用两类额度），随后按顺序补位。"""
     donation = require_donation(conn, campaign_id, donation_id)
     if donation["refunded"]:
         raise Conflict(f"捐款 {donation_id} 已退款，不支持重复退款")
@@ -210,12 +361,10 @@ def refund_donation(conn: sqlite3.Connection, campaign_id: int, donation_id: int
             "INSERT INTO donation_refund (donation_id, amount) VALUES (?, ?)",
             (donation_id, donation["amount"]),
         )
-        # 待拨随退款作废；已拨不动
-        conn.execute(
-            "DELETE FROM allocation WHERE donation_id=? AND status='pending'",
-            (donation_id,),
-        )
-        recompute_allocations(conn, campaign_id)
+        # 待拨随退款作废；已拨不动，继续占用个人上限与赞助总额
+        _delete_pending_allocation(conn, campaign_id, donation)
+        # 腾出的待拨额度按登记顺序给后续有效捐款补位（含跨项目）
+        _backfill_after_refund(conn, campaign_id, donation_id)
     return require_donation(conn, campaign_id, donation_id)
 
 
@@ -278,7 +427,15 @@ def confirm_disbursement(
         )
         disbursement_id = cur.lastrowid
         for aid, amt in submitted:
-            updated = conn.execute(
+            row = conn.execute(
+                "SELECT donation_id FROM allocation WHERE id=? AND status='pending'",
+                (aid,),
+            ).fetchone()
+            if row is None:
+                # 理论上前面的快照比对已排除此情况，兜底保证原子性
+                raise Conflict("待拨明细在确认过程中发生变化，整单退回")
+            donation_id = row["donation_id"]
+            conn.execute(
                 """
                 UPDATE allocation
                    SET status='disbursed', disbursed_at=datetime('now')
@@ -286,9 +443,28 @@ def confirm_disbursement(
                 """,
                 (aid, campaign_id, project_id),
             )
-            if updated.rowcount != 1:
-                # 理论上前面的快照比对已排除此情况，兜底保证原子性
-                raise Conflict("待拨明细在确认过程中发生变化，整单退回")
+            # 待拨 -> 已拨：四类额度的 pending 减、disbursed 增，总额度占用不变
+            conn.execute(
+                "UPDATE donation SET pending_amount = pending_amount - ?, "
+                "disbursed_amount = disbursed_amount + ? WHERE id=?",
+                (amt, amt, donation_id),
+            )
+            conn.execute(
+                "UPDATE donor SET pending_amount = pending_amount - ?, "
+                "disbursed_amount = disbursed_amount + ? "
+                "WHERE id = (SELECT donor_id FROM donation WHERE id=?)",
+                (amt, amt, donation_id),
+            )
+            conn.execute(
+                "UPDATE project SET pending_amount = pending_amount - ?, "
+                "disbursed_amount = disbursed_amount + ? WHERE id=?",
+                (amt, amt, project_id),
+            )
+            conn.execute(
+                "UPDATE campaign SET pending_amount = pending_amount - ?, "
+                "disbursed_amount = disbursed_amount + ? WHERE id=?",
+                (amt, amt, campaign_id),
+            )
             conn.execute(
                 """
                 INSERT INTO disbursement_item (disbursement_id, allocation_id, amount)
@@ -301,43 +477,28 @@ def confirm_disbursement(
 
 def campaign_status(conn: sqlite3.Connection, campaign_id: int) -> dict:
     campaign = require_campaign(conn, campaign_id)
-    totals = conn.execute(
-        """
-        SELECT
-            COALESCE(SUM(CASE WHEN status='pending'    THEN amount END), 0) AS pending_amount,
-            COALESCE(SUM(CASE WHEN status='disbursed' THEN amount END), 0) AS disbursed_amount
-          FROM allocation WHERE campaign_id=?
-        """,
-        (campaign_id,),
-    ).fetchone()
-    used = totals["pending_amount"] + totals["disbursed_amount"]
+    # 总额度直接读活动状态行，无需扫描 allocation
+    used = campaign["pending_amount"] + campaign["disbursed_amount"]
 
     donors = conn.execute(
         """
-        SELECT d.id AS donor_id, d.name AS donor_name, d.personal_cap AS personal_cap,
-               COALESCE((
-                   SELECT SUM(a.amount)
-                     FROM allocation a
-                     JOIN donation dn ON dn.id = a.donation_id
-                    WHERE dn.donor_id = d.id AND a.campaign_id = d.campaign_id
-               ), 0) AS used_amount
-          FROM donor d
-         WHERE d.campaign_id=?
-         ORDER BY d.id
+        SELECT id AS donor_id, name AS donor_name, personal_cap AS personal_cap,
+               pending_amount, disbursed_amount
+          FROM donor
+         WHERE campaign_id=?
+         ORDER BY id
         """,
         (campaign_id,),
     ).fetchall()
 
     projects = conn.execute(
         """
-        SELECT p.id AS project_id, p.name AS project_name,
-               COALESCE(SUM(CASE WHEN a.status='pending'    THEN a.amount END), 0) AS pending_amount,
-               COALESCE(SUM(CASE WHEN a.status='disbursed' THEN a.amount END), 0) AS disbursed_amount
-          FROM project p
-          LEFT JOIN allocation a ON a.project_id = p.id AND a.campaign_id = p.campaign_id
-         WHERE p.campaign_id=?
-         GROUP BY p.id
-         ORDER BY p.id
+        SELECT id AS project_id, name AS project_name,
+               pending_amount AS pending_amount,
+               disbursed_amount AS disbursed_amount
+          FROM project
+         WHERE campaign_id=?
+         ORDER BY id
         """,
         (campaign_id,),
     ).fetchall()
@@ -358,8 +519,10 @@ def campaign_status(conn: sqlite3.Connection, campaign_id: int) -> dict:
                 "donor_id": r["donor_id"],
                 "donor_name": r["donor_name"],
                 "personal_cap": r["personal_cap"],
-                "used_amount": r["used_amount"],
-                "remaining": r["personal_cap"] - r["used_amount"],
+                "used_amount": r["pending_amount"] + r["disbursed_amount"],
+                "remaining": r["personal_cap"]
+                - r["pending_amount"]
+                - r["disbursed_amount"],
             }
             for r in donors
         ],

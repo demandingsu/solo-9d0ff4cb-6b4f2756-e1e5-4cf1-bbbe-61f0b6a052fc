@@ -4,7 +4,10 @@
 - 赞助总额 100000，但四位捐款人个人上限合计仅 80000，个人上限先成为瓶颈；
 - 午餐待拨 70000（张三 30000、李四 20000、赵六 20000），奖学金待拨 10000（孙七）；
 - 张三、赵六的个人上限在午餐项目用尽，因此图书室两笔捐款（D4/D5）无待拨；
-- 演示退款 D1（张三/午餐）后，待拨重算，图书室会按登记顺序获得跨项目补位（README 有步骤）。
+- 演示退款 D1（张三/午餐）后，待拨按登记顺序补位，图书室会获得跨项目补位（README 有步骤）。
+
+播种逐笔走与线上相同的增量登记路径（services.create_donation），
+不做全量重算；额度列与待拨行在同一事务内自然一致。
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ from __future__ import annotations
 import sqlite3
 
 from .database import init_schema
-from .services import immediate_tx, recompute_allocations
+from .services import create_donation, immediate_tx
 
 DEMO_CAMPAIGN = {
     "name": "2026 冬季助学公益活动",
@@ -69,19 +72,13 @@ def seed_if_empty(conn: sqlite3.Connection) -> bool:
             )
             project_ids.append(cur.lastrowid)
 
-        for donor_idx, project_idx, amount in DEMO_DONATIONS:
-            conn.execute(
-                """
-                INSERT INTO donation (campaign_id, donor_id, project_id, amount)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    campaign_id,
-                    donor_ids[donor_idx - 1],
-                    project_ids[project_idx - 1],
-                    amount,
-                ),
-            )
-
-        recompute_allocations(conn, campaign_id)
+    # 逐笔登记：每笔独立的增量写事务，与线上 POST /donations 完全同路径
+    for donor_idx, project_idx, amount in DEMO_DONATIONS:
+        create_donation(
+            conn,
+            campaign_id,
+            donor_ids[donor_idx - 1],
+            project_ids[project_idx - 1],
+            amount,
+        )
     return True
