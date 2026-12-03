@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    image: matching-api:latest
+    container_name: matching-api
+    ports:
+      - "8000:8000"
+    environment:
+      MATCH_DB_PATH: /data/finance.db
+    volumes:
+      - matching-data:/data
+    restart: unless-stopped
+
+volumes:
+  matching-data:

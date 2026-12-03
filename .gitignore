@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# SQLite 与运行数据
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 测试/编辑器
+.pytest_cache/
+.coverage
+.vscode/
+.idea/
